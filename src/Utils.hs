@@ -4,18 +4,46 @@
 {-# LANGUAGE UnboxedTuples #-}
 {-# LANGUAGE Trustworthy #-}
 {-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE DataKinds #-}
+{-# LANGUAGE KindSignatures #-}
+{-# LANGUAGE RoleAnnotations #-}
 
 module Utils
     ( roundTo
     , i2d
     , maxExpt
     , magnitude
+    , intMagnitude
+    , negativeIntMagnitude
+    , positiveMagnitude
+    , toIntegerPositiveExponent
+    , timesIntMaybe
+    , IntSign(..)
+    , IntWithSign
+    , IntSignView(..)
+    , intSign
+    , fromIntWithSign
+    , IntegerWithSign
+    , IntegerClass(..)
+    , classifyIntegerWithSign
+    , fromIntegerWithSign
+    , toIntegerWithSign
     ) where
 
+#include "MachDeps.h"
+
 import GHC.Base (Int(I#), Char(C#), chr#, ord#, (+#))
+#if MIN_VERSION_base(4,16,0)
+import GHC.Base (timesInt2#)
+#else
+import GHC.Base (mulIntMayOflo#, (*#))
+#endif
 
 import qualified Data.Primitive.Array as Primitive
+import Data.Primitive.PrimArray (PrimArray, indexPrimArray, primArrayFromList)
 import           Control.Monad.ST             (runST)
+import           Data.Coerce                  (coerce)
+import GHC.Integer.Compat (IntRange(..), classifyInteger)
 
 import           Data.Bits                    (unsafeShiftR)
 
@@ -82,3 +110,194 @@ magnitude e | e < 0       = error "magnitude: with negative argument"
       cachedPow10 = fromInteger . Primitive.indexArray expts10
 
       hi = maxExpt - 1
+
+----------------------------------------------------------------------
+-- Fast scaling of 'Int' coefficients.
+----------------------------------------------------------------------
+
+#if WORD_SIZE_IN_BITS != 32 && WORD_SIZE_IN_BITS != 64
+#error "Utils: intMagnitude only supports platforms with a 32 or 64 bit word size (WORD_SIZE_IN_BITS)"
+#endif
+
+-- | The largest @k@ such that @10^k@ fits in an 'Int'.
+maxIntExponent :: Int
+#if WORD_SIZE_IN_BITS == 64
+maxIntExponent = 18
+#else
+maxIntExponent = 9
+#endif
+{-# INLINE maxIntExponent #-}
+
+-- | @Just (10^k)@, or 'Nothing' if that doesn't fit in an 'Int'.
+--
+-- This reads a top-level table of the powers of ten.
+intMagnitude :: IntWithSign 'Positive -> Maybe Int
+intMagnitude pk = case k > maxIntExponent of
+    True  -> Nothing
+    False -> Just (indexPrimArray intMagnitudes k)
+  where
+    k = fromIntWithSign pk
+{-# INLINE intMagnitude #-}
+
+-- | @Just (10^(-k))@ for a negative @k@, or 'Nothing' if that doesn't fit in
+-- an 'Int'.
+--
+-- The range is checked before @k@ is negated, so @k == minBound@, where
+-- @negate k@ would overflow, gives 'Nothing'.
+negativeIntMagnitude :: IntWithSign 'Negative -> Maybe Int
+negativeIntMagnitude nk = case k < negate maxIntExponent of
+    True  -> Nothing
+    False -> Just (indexPrimArray intMagnitudes (negate k))
+  where
+    k = fromIntWithSign nk
+{-# INLINE negativeIntMagnitude #-}
+
+-- | @positiveMagnitude k == 10^k@. 'magnitude' for an exponent known to be
+-- positive.
+positiveMagnitude :: Num a => IntWithSign 'Positive -> a
+positiveMagnitude = magnitude . fromIntWithSign
+{-# INLINE positiveMagnitude #-}
+
+-- | @c * 10^k@. A power of ten that fits in an 'Int' comes from the 'Int'
+-- table.
+toIntegerPositiveExponent :: Integer -> IntWithSign 'Positive -> Integer
+toIntegerPositiveExponent c pk = case intMagnitude pk of
+    Just m  -> c * toInteger m
+    Nothing -> c * positiveMagnitude pk
+{-# INLINE toIntegerPositiveExponent #-}
+
+-- | @10^k@ for @0 <= k <= 'maxIntExponent'@. Read it through 'intMagnitude'
+-- or 'negativeIntMagnitude', which check the range.
+--
+-- This would be faster if we had a way of making this unboxed.
+-- But GHC doesn't yet allow unboxed top level constants.
+-- So every time this table is accessed the code has to check 
+-- whether it's already evaluated.
+-- Which for anything other than the first time, the answer will be YES.
+-- But the check still takes some time.
+-- This ends up benchmarking almost as fast as a hard coded jump table
+-- still though, as incorrect branch predictions hit performance as 
+-- hard as a quick check whether thunk is evaluated.
+-- Also the jump table is only (slightly) faster when it's inlined.
+-- Which bloats code size. Without inlining the jump table is much slower.
+-- So this approach is almost as fast and greatly reduces code size.
+intMagnitudes :: PrimArray Int
+intMagnitudes = primArrayFromList
+    [ 1
+    , 10
+    , 100
+    , 1000
+    , 10000
+    , 100000
+    , 1000000
+    , 10000000
+    , 100000000
+    , 1000000000
+#if WORD_SIZE_IN_BITS == 64
+    , 10000000000
+    , 100000000000
+    , 1000000000000
+    , 10000000000000
+    , 100000000000000
+    , 1000000000000000
+    , 10000000000000000
+    , 100000000000000000
+    , 1000000000000000000
+#endif
+    ]
+
+-- | @Just (a * b)@, or 'Nothing' if that overflows an 'Int'.
+timesIntMaybe :: Int -> Int -> Maybe Int
+#if MIN_VERSION_base(4,16,0)
+-- timesInt2# (GHC 9.2 and later) gives the full double-word product, and
+-- its first result says whether the high word is needed, i.e. whether the
+-- product overflows an 'Int'.
+timesIntMaybe (I# a) (I# b) = case timesInt2# a b of
+    (# 0#, _, lo #) -> Just (I# lo)
+    _               -> Nothing
+#else
+-- mulIntMayOflo# is only guaranteed to return 0 when the product definitely
+-- doesn't overflow. Otherwise it may overflow, so check with 'Integer'
+-- arithmetic.
+timesIntMaybe x@(I# a) y@(I# b) = case mulIntMayOflo# a b of
+    0# -> Just (I# (a *# b))
+    _ | p >= toInteger (minBound :: Int)
+      , p <= toInteger (maxBound :: Int) -> Just (fromInteger p)
+      | otherwise                         -> Nothing
+  where
+    p = toInteger x * toInteger y
+#endif
+{-# INLINE timesIntMaybe #-}
+
+----------------------------------------------------------------------
+-- 'Int's with a known sign.
+----------------------------------------------------------------------
+
+-- | The sign of an 'Int', used as a kind.
+data IntSign = Positive | Zero | Negative
+
+-- | An 'Int' whose sign is @sign@.
+--
+-- The constructor isn't exported, so the only way to get one is 'intSign',
+-- which checks the sign. The role is nominal so that 'coerce' can't change
+-- the sign either.
+newtype IntWithSign (sign :: IntSign) = IntWithSign Int
+type role IntWithSign nominal
+
+-- | The result of 'intSign'.
+data IntSignView
+    = PositiveInt !(IntWithSign 'Positive)
+    | ZeroInt
+    | NegativeInt !(IntWithSign 'Negative)
+
+-- | Classify an 'Int' by its sign.
+--
+-- This is the same comparison as @compare n 0@. It is inlined, so after
+-- case-of-known-constructor the 'IntSignView' is never allocated.
+intSign :: Int -> IntSignView
+intSign n = case compare n 0 of
+    GT -> PositiveInt (IntWithSign n)
+    EQ -> ZeroInt
+    LT -> NegativeInt (IntWithSign n)
+{-# INLINE intSign #-}
+
+-- | The 'Int' itself.
+fromIntWithSign :: IntWithSign sign -> Int
+fromIntWithSign = coerce
+{-# INLINE fromIntWithSign #-}
+
+-- | An 'Integer' whose sign is @sign@. Like 'IntWithSign', the constructor
+-- isn't exported and the role is nominal.
+newtype IntegerWithSign (sign :: IntSign) = IntegerWithSign Integer
+type role IntegerWithSign nominal
+
+-- | The 'Integer' itself.
+fromIntegerWithSign :: IntegerWithSign sign -> Integer
+fromIntegerWithSign = coerce
+{-# INLINE fromIntegerWithSign #-}
+
+-- | 'toInteger' keeps the sign.
+toIntegerWithSign :: IntWithSign sign -> IntegerWithSign sign
+toIntegerWithSign = IntegerWithSign . toInteger . fromIntWithSign
+{-# INLINE toIntegerWithSign #-}
+
+-- | The result of 'classifyIntegerWithSign'.
+data IntegerClass
+    = SmallInteger !Int
+      -- ^ The value fits in an 'Int'.
+    | LargePositive !(IntegerWithSign 'Positive)
+      -- ^ The value is above @maxBound :: Int@, so it is positive.
+    | LargeNegative !(IntegerWithSign 'Negative)
+      -- ^ The value is below @minBound :: Int@, so it is negative.
+
+-- | 'classifyInteger', keeping the sign that a value outside the 'Int' range
+-- is known to have.
+--
+-- It is inlined, so after case-of-known-constructor neither the
+-- 'IntegerClass' nor the 'IntRange' is allocated.
+classifyIntegerWithSign :: Integer -> IntegerClass
+classifyIntegerWithSign c = case classifyInteger c of
+    InIntRange i  -> SmallInteger i
+    AboveIntRange -> LargePositive (IntegerWithSign c)
+    BelowIntRange -> LargeNegative (IntegerWithSign c)
+{-# INLINE classifyIntegerWithSign #-}

@@ -7,6 +7,7 @@
 {-# LANGUAGE DeriveLift #-}
 {-# LANGUAGE StandaloneDeriving #-}
 {-# LANGUAGE ViewPatterns #-}
+{-# LANGUAGE DataKinds #-}
 
 -- |
 -- Module      :  Data.Scientific
@@ -79,6 +80,8 @@ module Data.Scientific
     , toRealFloat
     , toBoundedRealFloat
     , toBoundedInteger
+    , toBoundedIntegerOrErrorReason
+    , ToBoundedIntegerError(..)
     , fromFloatDigits
 
       -- * Parsing
@@ -120,8 +123,18 @@ import qualified Text.ParserCombinators.ReadP    as ReadP
 import           Text.ParserCombinators.ReadP     ( ReadP )
 import           Data.Text.Lazy.Builder.RealFloat (FPFormat(..))
 
-import GHC.Integer.Compat (quotRemInteger, quotInteger, divInteger)
-import Utils              (maxExpt, roundTo, magnitude)
+import GHC.Integer.Compat (quotRemInteger, quotInteger, divInteger,
+                           IntRange(..), classifyInteger)
+import Utils              (maxExpt, roundTo, magnitude,
+                           intMagnitude, negativeIntMagnitude,
+                           toIntegerPositiveExponent,
+                           timesIntMaybe,
+                           IntSign(..), IntWithSign, IntSignView(..),
+                           intSign, fromIntWithSign,
+                           IntegerWithSign, IntegerClass(..),
+                           classifyIntegerWithSign,
+                           fromIntegerWithSign, toIntegerWithSign)
+import GHC.Base           (quotRemInt)
 
 import Language.Haskell.TH.Syntax (Lift (..))
 
@@ -786,39 +799,26 @@ toBoundedRealFloat s@(Scientific c e)
     sign x | c < 0     = -x
            | otherwise =  x
 
+-- | The reasons why 'toBoundedIntegerOrErrorReason' can fail.
+data ToBoundedIntegerError
+    = NotAnInteger
+      -- ^ The number has a fractional part.
+    | AboveUpperBound
+      -- ^ The number is greater than the upper bound of the target type.
+    | BelowLowerBound
+      -- ^ The number is smaller than the lower bound of the target type.
+    deriving (Eq, Ord, Show, Enum, Bounded)
+
 -- | Convert a `Scientific` to a bounded integer.
 --
 -- If the given `Scientific` doesn't fit in the target representation, it will
--- return `Nothing`.
+-- return `Nothing`. Use 'toBoundedIntegerOrErrorReason' to find out why.
 --
 -- This function also guards against computing huge Integer magnitudes (@10^e@)
 -- that could fill up all space and crash your program.
-toBoundedInteger :: forall i. (Integral i, Bounded i) => Scientific -> Maybe i
-toBoundedInteger (isInteger_ -> Just (Scientific c e))
-    | c == 0         = fromIntegerBounded 0
-    | e == 0         = fromIntegerBounded c
-    | dangerouslyBig = Nothing
-    | otherwise      = fromIntegerBounded n
-  where
-    l  = integerLog10' (abs c) + e
-
-    -- whether logarithm of s is bigger than logarithm of source type bounds
-    dangerouslyBig = l > 1 + integerLog10' (max (abs iMinBound) (abs iMaxBound))
-
-    fromIntegerBounded :: Integer -> Maybe i
-    fromIntegerBounded i
-        | i < iMinBound || i > iMaxBound = Nothing
-        | otherwise                      = Just $ fromInteger i
-
-    iMinBound = toInteger (minBound :: i)
-    iMaxBound = toInteger (maxBound :: i)
-
-    -- This should not be evaluated if the given Scientific is dangerouslyBig
-    -- since it could consume all space and crash the process
-    n :: Integer
-    n = c * magnitude e
-
-toBoundedInteger _ = Nothing
+toBoundedInteger :: (Integral i, Bounded i) => Scientific -> Maybe i
+toBoundedInteger = toBoundedIntegerWith (const Nothing) Just
+{-# INLINABLE toBoundedInteger #-}
 
 {-# SPECIALIZE toBoundedInteger :: Scientific -> Maybe Int #-}
 {-# SPECIALIZE toBoundedInteger :: Scientific -> Maybe Int8 #-}
@@ -830,6 +830,236 @@ toBoundedInteger _ = Nothing
 {-# SPECIALIZE toBoundedInteger :: Scientific -> Maybe Word16 #-}
 {-# SPECIALIZE toBoundedInteger :: Scientific -> Maybe Word32 #-}
 {-# SPECIALIZE toBoundedInteger :: Scientific -> Maybe Word64 #-}
+
+-- | Like 'toBoundedInteger', but reports why the conversion failed.
+--
+-- >>> toBoundedIntegerOrErrorReason 127 :: Either ToBoundedIntegerError Int8
+-- Right 127
+-- >>> toBoundedIntegerOrErrorReason 1.28e2 :: Either ToBoundedIntegerError Int8
+-- Left AboveUpperBound
+-- >>> toBoundedIntegerOrErrorReason (-1.29e2) :: Either ToBoundedIntegerError Int8
+-- Left BelowLowerBound
+-- >>> toBoundedIntegerOrErrorReason 1.5 :: Either ToBoundedIntegerError Int8
+-- Left NotAnInteger
+--
+-- @since 0.3.11.0
+toBoundedIntegerOrErrorReason
+    :: (Integral i, Bounded i) => Scientific -> Either ToBoundedIntegerError i
+toBoundedIntegerOrErrorReason = toBoundedIntegerWith Left Right
+{-# INLINABLE toBoundedIntegerOrErrorReason #-}
+
+{-# SPECIALIZE toBoundedIntegerOrErrorReason :: Scientific -> Either ToBoundedIntegerError Int #-}
+{-# SPECIALIZE toBoundedIntegerOrErrorReason :: Scientific -> Either ToBoundedIntegerError Int8 #-}
+{-# SPECIALIZE toBoundedIntegerOrErrorReason :: Scientific -> Either ToBoundedIntegerError Int16 #-}
+{-# SPECIALIZE toBoundedIntegerOrErrorReason :: Scientific -> Either ToBoundedIntegerError Int32 #-}
+{-# SPECIALIZE toBoundedIntegerOrErrorReason :: Scientific -> Either ToBoundedIntegerError Int64 #-}
+{-# SPECIALIZE toBoundedIntegerOrErrorReason :: Scientific -> Either ToBoundedIntegerError Word #-}
+{-# SPECIALIZE toBoundedIntegerOrErrorReason :: Scientific -> Either ToBoundedIntegerError Word8 #-}
+{-# SPECIALIZE toBoundedIntegerOrErrorReason :: Scientific -> Either ToBoundedIntegerError Word16 #-}
+{-# SPECIALIZE toBoundedIntegerOrErrorReason :: Scientific -> Either ToBoundedIntegerError Word32 #-}
+{-# SPECIALIZE toBoundedIntegerOrErrorReason :: Scientific -> Either ToBoundedIntegerError Word64 #-}
+
+-- | The shared implementation of 'toBoundedInteger' and
+-- 'toBoundedIntegerOrErrorReason', with continuations for failure and
+-- success.
+--
+-- Each public function is a separate instantiation of this, so its result
+-- type is built directly. Defining 'toBoundedInteger' on top of the 'Either'
+-- version instead allocates a 'Right' and then converts it to a 'Just'.
+--
+-- The coefficient and both bounds of @i@ are classified as fitting in an
+-- 'Int', or lying above or below the 'Int' range ('classifyInteger'). At a
+-- known type the bounds are constants, so every branch on them folds away.
+--
+-- * If the coefficient fits in an 'Int', @c * 10^e@ is computed as an 'Int'
+--   without 'Integer' arithmetic: a multiply by 'intMagnitude' with an
+--   overflow check for a positive exponent, or an exact division
+--   ('quotPow10Int') for a negative one. The 'Int' is compared against the
+--   bounds.
+--
+-- * A value outside the 'Int' range with a non-negative exponent (an
+--   overflowing @c * 10^e@, or a coefficient that doesn't fit in an 'Int')
+--   is rejected at once, unless the bound of @i@ on that side is also outside
+--   the 'Int' range. Only then is 'Integer' arithmetic used, e.g. for
+--   'Word64' values above @maxBound :: Int@.
+--
+-- * A coefficient outside the 'Int' range with a negative exponent is rare.
+--   It is normalised ('scaleDownInteger'), and the result is
+--   compared against the bounds as an 'Integer'.
+--
+-- So after specialisation, types whose bounds fit in an 'Int' have no
+-- 'Integer' arithmetic of their own, except on that rare path.
+toBoundedIntegerWith
+    :: forall i r. (Integral i, Bounded i)
+    => (ToBoundedIntegerError -> r) -> (i -> r) -> Scientific -> r
+toBoundedIntegerWith failure success (Scientific c e) =
+    case intSign e of
+      PositiveInt pe -> case classifyIntegerWithSign c of
+        SmallInteger ci -> case intMagnitude pe of
+          -- 10^e doesn't fit in an 'Int'.
+          Nothing -> case intSign ci of
+            PositiveInt pci -> fromScaledPositive (toIntegerWithSign pci) pe
+            NegativeInt nci -> fromScaledNegative (toIntegerWithSign nci) pe
+            ZeroInt         -> fromInIntRange 0
+          Just m  -> case timesIntMaybe ci m of
+            Just n  -> fromInIntRange n
+            -- ci * m overflows an 'Int', on the side of ci's sign. Both
+            -- factors are known, so this is a single 'Integer' multiply.
+            Nothing -> case intSign ci of
+              PositiveInt _ -> fromIntegerAboveIntRange (toInteger ci * toInteger m)
+              NegativeInt _ -> fromIntegerBelowIntRange (toInteger ci * toInteger m)
+              -- 0 * m can't overflow.
+              ZeroInt       -> fromInIntRange 0
+        -- A large coefficient: c * 10^e is outside the 'Int' range too, on
+        -- the same side.
+        LargePositive pc -> fromScaledPositive pc pe
+        LargeNegative nc -> fromScaledNegative nc pe
+      -- The value is c itself.
+      ZeroInt -> case classifyInteger c of
+        InIntRange ci -> fromInIntRange ci
+        AboveIntRange -> fromIntegerAboveIntRange c
+        BelowIntRange -> fromIntegerBelowIntRange c
+      NegativeInt ne -> case classifyInteger c of
+        InIntRange ci -> case quotPow10Int ci ne of
+          Just n  -> fromInIntRange n
+          Nothing -> failure NotAnInteger
+        _ -> fromScaledDown ne
+  where
+    -- An 'Int' value, compared against the bounds of i.
+    --
+    -- The bound on n's side of zero is checked first. Without specialisation
+    -- each bound is built through the dictionaries at run time, so a value
+    -- past that bound fails after building only one of them. The bound on the
+    -- other side of zero only needs checking if it has crossed zero, e.g. a
+    -- negative upper bound. At a known type the bounds are constants, so the
+    -- cases on 'upperBoundRange' and 'lowerBoundRange' fold away, and each
+    -- path compares n against only one bound.
+    fromInIntRange :: Int -> r
+    fromInIntRange n = case n < 0 of
+        True -> case isBelowLowerBound of
+          True  -> failure BelowLowerBound
+          False -> case isUpperBoundNegative of
+            True  -> case isAboveUpperBound of
+              True  -> failure AboveUpperBound
+              False -> success (fromIntegral n)
+            False -> success (fromIntegral n)
+        False -> case isAboveUpperBound of
+          True  -> failure AboveUpperBound
+          False -> case isLowerBoundPositive of
+            True  -> case isBelowLowerBound of
+              True  -> failure BelowLowerBound
+              False -> success (fromIntegral n)
+            False -> success (fromIntegral n)
+      where
+        isAboveUpperBound = case upperBoundRange of
+          InIntRange ub -> n > ub
+          AboveIntRange -> False
+          BelowIntRange -> True
+        isBelowLowerBound = case lowerBoundRange of
+          InIntRange lb -> n < lb
+          BelowIntRange -> False
+          AboveIntRange -> True
+        isUpperBoundNegative = case upperBoundRange of
+          InIntRange ub -> ub < 0
+          AboveIntRange -> False
+          BelowIntRange -> True
+        isLowerBoundPositive = case lowerBoundRange of
+          InIntRange lb -> lb > 0
+          BelowIntRange -> False
+          AboveIntRange -> True
+
+    lowerBound, upperBound :: Integer
+    lowerBound = toInteger (minBound :: i)
+    upperBound = toInteger (maxBound :: i)
+
+    -- So lower and upper bound are both Integers
+    -- In most cases, at compile time their implementation
+    -- will tell us exactly what Integer constructor they use.
+    -- So we can immediately tell at compile time whether an integers
+    -- bounds are larger than `Int` or smaller.
+    lowerBoundRange, upperBoundRange :: IntRange
+    lowerBoundRange = classifyInteger lowerBound
+    upperBoundRange = classifyInteger upperBound
+
+    -- The logarithm of the bounds of i. This is a constant at a known type.
+    boundsLog10 :: Int
+    boundsLog10 = integerLog10' (max (abs lowerBound) (abs upperBound))
+
+    -- pc * 10^pe, which is above the 'Int' range: either pc is, or pe is
+    -- too big for 10^pe to fit in an 'Int'. It can only fit if the upper
+    -- bound of i is above the 'Int' range too.
+    --
+    -- Even then, pc is positive, so the value is at least @10^pe@. The bounds are below @10^(boundsLog10 + 1)@, so if
+    -- @pe > boundsLog10@ the value is too large without computing anything.
+    -- This check also keeps @pc * 10^pe@ small: @10^pe@ is then no larger
+    -- than the bounds, so the product is only that much larger than @pc@, which is
+    -- already in memory. Without it, e.g. @1e1000000000 :: Word64@ would
+    -- build a huge 'Integer'.
+    --
+    -- The 'upperBoundRange' check comes first so that for types whose upper
+    -- bound fits in an 'Int', this folds to a failure without reading
+    -- 'boundsLog10'. 'fromIntegerAboveIntRange' checks it again, but GHC
+    -- knows the constructor by then and removes that check.
+    fromScaledPositive :: IntegerWithSign 'Positive -> IntWithSign 'Positive -> r
+    fromScaledPositive pc pe = case upperBoundRange of
+      AboveIntRange -> case fromIntWithSign pe > boundsLog10 of
+        True  -> failure AboveUpperBound
+        False -> fromIntegerAboveIntRange
+                   (toIntegerPositiveExponent (fromIntegerWithSign pc) pe)
+      _ -> failure AboveUpperBound
+
+    -- nc * 10^pe, which is below the 'Int' range. See 'fromScaledPositive'.
+    fromScaledNegative :: IntegerWithSign 'Negative -> IntWithSign 'Positive -> r
+    fromScaledNegative nc pe = case lowerBoundRange of
+      BelowIntRange -> case fromIntWithSign pe > boundsLog10 of
+        True  -> failure BelowLowerBound
+        False -> fromIntegerBelowIntRange
+                   (toIntegerPositiveExponent (fromIntegerWithSign nc) pe)
+      _ -> failure BelowLowerBound
+
+    -- n is above the 'Int' range. It can only fit if the upper bound of i
+    -- is above the 'Int' range too, and then it is compared against the
+    -- bounds. n is above every 'Int', so the lower bound only needs
+    -- comparing if it is above the 'Int' range as well.
+    --
+    -- n is lazy: where this folds to a failure, it is never computed.
+    fromIntegerAboveIntRange :: Integer -> r
+    fromIntegerAboveIntRange n = case upperBoundRange of
+      AboveIntRange -> case n > upperBound of
+        True  -> failure AboveUpperBound
+        False -> case lowerBoundRange of
+          AboveIntRange -> case n < lowerBound of
+            True  -> failure BelowLowerBound
+            False -> success (fromInteger n)
+          _ -> success (fromInteger n)
+      _ -> failure AboveUpperBound
+
+    -- n is below the 'Int' range. See 'fromIntegerAboveIntRange'.
+    fromIntegerBelowIntRange :: Integer -> r
+    fromIntegerBelowIntRange n = case lowerBoundRange of
+      BelowIntRange -> case n < lowerBound of
+        True  -> failure BelowLowerBound
+        False -> case upperBoundRange of
+          BelowIntRange -> case n > upperBound of
+            True  -> failure AboveUpperBound
+            False -> success (fromInteger n)
+          _ -> success (fromInteger n)
+      _ -> failure BelowLowerBound
+
+    -- c * 10^ne for a coefficient outside the 'Int' range. This is rare, so
+    -- normalise it and compare the result as an 'Integer'.
+    fromScaledDown :: IntWithSign 'Negative -> r
+    fromScaledDown ne = case scaleDownInteger c ne of
+      Just n  -> fromIntegerValue n
+      Nothing -> failure NotAnInteger
+
+    fromIntegerValue :: Integer -> r
+    fromIntegerValue n = case n < lowerBound of
+      True  -> failure BelowLowerBound
+      False -> case n > upperBound of
+        True  -> failure AboveUpperBound
+        False -> success (fromInteger n)
+{-# INLINE toBoundedIntegerWith #-}
 
 -- | @floatingOrInteger@ determines if the scientific is floating point or
 -- integer.
@@ -877,22 +1107,57 @@ isInteger = isJust . isInteger_
 --
 -- @since 0.3.9
 --
+-- For a negative exponent, a coefficient that fits in an 'Int' is divided on
+-- 'Int' with 'quotPow10Int'. The result then always has exponent 0, which
+-- 'toIntegral' and the other callers rely on.
 isInteger_ :: Scientific -> Maybe Scientific
-isInteger_ s@(Scientific c e)
-    | e >= 0 = Just s
-    | c == 0 = Just (Scientific c 0)
-    | integerLog10' (abs c) < negate e = Nothing
+isInteger_ s@(Scientific c e) = case intSign e of
+    NegativeInt ne -> (\q -> Scientific q 0) <$> case classifyInteger c of
+      InIntRange ci -> toInteger <$> quotPow10Int ci ne
+      _             -> scaleDownInteger c ne
+    _ -> Just s
+{-# INLINE isInteger_ #-}
+
+-- | @Just (c * 10^e)@, if that is an integer.
+--
+-- The quotient always fits in an 'Int'. When @10^(-e)@ is bigger than any
+-- 'Int' ('negativeIntMagnitude' gives 'Nothing'), only a zero coefficient
+-- gives an integer. 'quotRemInt' skips the checks 'quotRem' makes for a
+-- divisor of 0 or -1, which a power of ten never is.
+quotPow10Int :: Int -> IntWithSign 'Negative -> Maybe Int
+quotPow10Int c ne = case negativeIntMagnitude ne of
+    Nothing -> case c of
+      0 -> Just 0
+      _ -> Nothing
+    Just m -> case c `quotRemInt` m of
+      (q, 0) -> Just q
+      _      -> Nothing
+{-# INLINE quotPow10Int #-}
+
+-- | @c * 10^e@ for a coefficient outside the 'Int' range, if it is an
+-- integer.
+scaleDownInteger :: Integer -> IntWithSign 'Negative -> Maybe Integer
+scaleDownInteger c ne
+    -- This is @integerLog10' (abs c) < negate e@, written as a sum so it
+    -- can't overflow: the log is non-negative and e is negative here.
+    -- @negate minBound == minBound@, so the negated form wrongly let
+    -- e == minBound through to @magnitude (negate e)@, which errors on a
+    -- negative argument.
+    | integerLog10' (abs c) + e < 0 = Nothing
 
     -- here the magnitude (negate e) is smaller than c because of previous check.
+    -- That also means e > minBound, so negate e doesn't overflow.
     -- thus dividing by it once is at least as fast as normalising of whole scientific number
     -- in the worst case.
     | c < 0
     , let (q, r) = quotRem (negate c) (magnitude (negate e))
-    = if r == 0 then Just (Scientific (negate q) 0) else Nothing
+    = if r == 0 then Just (negate q) else Nothing
 
     | otherwise
     , let (q, r) = quotRem c (magnitude (negate e))
-    = if r == 0 then Just (Scientific q 0) else Nothing
+    = if r == 0 then Just q else Nothing
+  where
+    e = fromIntWithSign ne
 
 ----------------------------------------------------------------------
 -- Parsing

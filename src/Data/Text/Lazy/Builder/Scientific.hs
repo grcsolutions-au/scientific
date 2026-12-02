@@ -14,7 +14,7 @@ import Data.Text.Lazy.Builder.RealFloat (FPFormat(..))
 import Data.Text.Lazy.Builder       (Builder, fromString, singleton, fromText)
 import Data.Text.Lazy.Builder.Int   (decimal)
 import qualified Data.Text as T     (replicate)
-import Utils (roundTo, i2d)
+import Utils (roundTo, i2d, decimalLayout, roundLayout, showLayoutDigits)
 
 import Data.Monoid                  ((<>))
 
@@ -31,36 +31,34 @@ formatScientificBuilder :: FPFormat
                         -> Scientific
                         -> Builder
 formatScientificBuilder fmt decs scntfc
-   | scntfc < 0 = singleton '-' <> doFmt fmt (Scientific.toDecimalDigits (-scntfc))
-   | otherwise  =                  doFmt fmt (Scientific.toDecimalDigits   scntfc)
+   | scntfc < 0 = singleton '-' <> doFmt fmt (-scntfc)
+   | otherwise  =                  doFmt fmt   scntfc
  where
-  doFmt format (is, e) =
-    let ds = map i2d is in
-    case format of
-     Generic ->
-      doFmt (if e < 0 || e > 7 then Exponent else Fixed)
-            (is,e)
-     Exponent ->
+  doFmt format s = case format of
+     Generic -> case layout of
+       (is, 1, pe) | pe >= -1 && pe <= 6 -> fmtFixed (is, pe + 1)
+       _                                 -> fmtExponent layout
+     Exponent -> fmtExponent layout
+     Fixed -> fmtFixed (Scientific.toDecimalDigits s)
+   where
+    layout = case Scientific.normalize s of
+      n -> decimalLayout (Scientific.coefficient n) (Scientific.base10Exponent n)
+
+  fmtExponent (is, p, pe) =
       case decs of
-       Nothing ->
-        let show_e' = decimal (e-1) in
-        case ds of
-          "0"     -> "0.0e0"
-          [d]     -> singleton d <> ".0e" <> show_e'
-          (d:ds') -> singleton d <> singleton '.' <> fromString ds' <> singleton 'e' <> show_e'
-          []      -> error $ "Data.Text.Lazy.Builder.Scientific.formatScientificBuilder" ++
-                             "/doFmt/Exponent: []"
+       Nothing -> case is of
+         [0] -> "0.0e0"
+         _   -> fromString (showLayoutDigits is p) <> singleton 'e' <> decimal pe
        Just dec ->
         let dec' = max dec 1 in
         case is of
          [0] -> "0." <> fromText (T.replicate dec' "0") <> "e0"
-         _ ->
-          let (ei,is') = roundTo (dec'+1) is
-          in case map i2d (if ei > 0 then init is' else is') of
-               [] -> mempty
-               d:ds' -> singleton d <> singleton '.' <> fromString ds' <> singleton 'e' <> decimal (e-1+ei)
-     Fixed ->
+         _ -> case roundLayout (p + dec') (is, p, pe) of
+                (is', p', pe') -> fromString (showLayoutDigits is' p') <> singleton 'e' <> decimal pe'
+
+  fmtFixed (is, e) =
       let
+       ds = map i2d is
        mk0 ls = case ls of { "" -> "0" ; _ -> fromString ls}
       in
       case decs of

@@ -11,6 +11,9 @@
 module Utils
     ( roundTo
     , i2d
+    , decimalLayout
+    , roundLayout
+    , showLayoutDigits
     , maxExpt
     , magnitude
     , intMagnitude
@@ -46,6 +49,7 @@ import           Data.Coerce                  (coerce)
 import GHC.Integer.Compat (IntRange(..), classifyInteger)
 
 import           Data.Bits                    (unsafeShiftR)
+import           Data.Char                    (ord)
 
 roundTo :: Int -> [Int] -> (Int, [Int])
 roundTo d is =
@@ -72,6 +76,65 @@ roundTo d is =
 {-# INLINE i2d #-}
 i2d :: Int -> Char
 i2d (I# i#) = C# (chr# (ord# '0'# +# i# ))
+
+----------------------------------------------------------------------
+-- Laying out digits for printing
+----------------------------------------------------------------------
+
+-- | How to print a positive number @c * 10^e@ in exponent notation, given
+-- its normalized coefficient and exponent: its digits @ds@, how many of them
+-- go before the decimal point @p@, and the exponent @pe@ to print. The number
+-- is the digits with the point after the first @p@ of them, times @10^pe@.
+--
+-- Usually @p@ is @1@, as in @1.5e3@, so @pe = e + length ds - 1@. That
+-- doesn't fit in an 'Int' when @e@ is near 'maxBound', so then @pe@ is
+-- 'maxBound' and more digits go before the point, as in
+-- @15.0e9223372036854775807@. And parsers read the exponent's digits into an
+-- 'Int' before negating them, so they can't read
+-- @e-9223372036854775808@: for @1e(minBound)@ @p@ is @0@, and it prints as
+-- @0.1e-9223372036854775807@. So @minBound < pe <= maxBound@.
+--
+-- Zero is @([0], 1, -1)@, so that its exponent in 'toDecimalDigits' terms,
+-- @pe + 1@, is @0@.
+decimalLayout :: Integer -> Int -> ([Int], Int, Int)
+decimalLayout 0 _ = ([0], 1, -1)
+decimalLayout c e
+    -- n >= 1, so maxBound - (n - 1) doesn't overflow. Here
+    -- 0 <= maxBound - e < n - 1, so 2 <= p <= n.
+  | e > maxBound - (n - 1) = (ds, n - (maxBound - e), maxBound)
+  | n == 1, e == minBound  = (ds, 0, minBound + 1)
+  | otherwise              = (ds, 1, e + (n - 1))
+  where
+    -- show for Integer is faster than repeated quotRem _ 10
+    ds = map (\d -> ord d - ord '0') (show c)
+    n = length ds
+{-# INLINE decimalLayout #-}
+
+-- | Round a 'decimalLayout' to its first @n@ digits. When rounding carries
+-- into a new leading digit, the exponent goes up by one and the last digit is
+-- dropped, or, if the exponent is already 'maxBound', one more digit goes
+-- before the point, so that the exponent still fits in an 'Int'.
+roundLayout :: Int -> ([Int], Int, Int) -> ([Int], Int, Int)
+roundLayout n (is, p, pe) = case roundTo n is of
+    (0, is') -> (is', p, pe)
+    (_, is')
+      | pe < maxBound -> (init is', p, pe + 1)
+      | otherwise     -> (is', p + 1, pe)
+
+-- | The digits of a 'decimalLayout' with the decimal point after the first
+-- @p@ of them, and a @0@ on a side of the point that has no digits.
+showLayoutDigits :: [Int] -> Int -> String
+showLayoutDigits is 1 = case map i2d is of
+    -- The usual layout, built without splitting the digits.
+    d : ds -> d : '.' : orZero ds
+    []     -> "0.0"
+showLayoutDigits is p = case splitAt p (map i2d is) of
+    (before, after) -> orZero before ++ '.' : orZero after
+{-# INLINE showLayoutDigits #-}
+
+orZero :: String -> String
+orZero "" = "0"
+orZero ds = ds
 
 ----------------------------------------------------------------------
 -- Exponentiation with a cache for the most common numbers.

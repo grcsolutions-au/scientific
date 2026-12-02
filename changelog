@@ -8,6 +8,17 @@
 	* Fix run-time crash ("magnitude: with negative argument") in
 	  'isInteger', 'isFloating', 'floatingOrInteger' and 'toBoundedInteger' 
 	  when the exponent is minBound :: Int.
+	* Fix printing numbers with exponents near maxBound or at minBound,
+	  which 'show', 'formatScientific' and both 'formatScientificBuilder's
+	  printed as a different number because the exponent wrapped around.
+	  The printed exponent now always fits in an Int and isn't minBound,
+	  so that parsers can read it back: near maxBound more digits go
+	  before the decimal point, as in 15.0e9223372036854775807, and
+	  scientific 1 minBound prints as 0.1e-9223372036854775807.
+	* 'normalize' no longer wraps the exponent around: it stops at
+	  maxBound, leaving trailing zeros in the coefficient if needed.
+	* 'toDecimalDigits' calls 'error' when its exponent doesn't fit in an
+	  Int, instead of returning a wrapped exponent.
 
 0.3.10.0
 

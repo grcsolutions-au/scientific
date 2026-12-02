@@ -126,6 +126,7 @@ import           Data.Text.Lazy.Builder.RealFloat (FPFormat(..))
 import GHC.Integer.Compat (quotRemInteger, quotInteger, divInteger,
                            IntRange(..), classifyInteger)
 import Utils              (maxExpt, roundTo, magnitude,
+                           decimalLayout, roundLayout, showLayoutDigits,
                            intMagnitude, negativeIntMagnitude,
                            toIntegerPositiveExponent,
                            timesIntMaybe,
@@ -1268,24 +1269,24 @@ instance Show Scientific where
         prefixMinusPrec = 6
 
         showPositive :: Scientific -> ShowS
-        showPositive = showString . fmtAsGeneric . toDecimalDigits
+        showPositive = showString . fmtAsGeneric . positiveLayout
 
-        fmtAsGeneric :: ([Int], Int) -> String
-        fmtAsGeneric x@(_is, e)
-            | e < 0 || e > 7 = fmtAsExponent x
-            | otherwise      = fmtAsFixed    x
+        fmtAsGeneric :: ([Int], Int, Int) -> String
+        fmtAsGeneric x = case x of
+            (is, 1, pe) | pe >= -1 && pe <= 6 -> fmtAsFixed (is, pe + 1)
+            _                                 -> fmtAsExponent x
 
-fmtAsExponent :: ([Int], Int) -> String
-fmtAsExponent (is, e) =
-    case ds of
-      "0"     -> "0.0e0"
-      [d]     -> d : '.' :'0' : 'e' : show_e'
-      (d:ds') -> d : '.' : ds' ++ ('e' : show_e')
-      []      -> error "formatScientific/doFmt/FFExponent: []"
-  where
-    show_e' = show (e-1)
+-- | The 'decimalLayout' of a positive number.
+positiveLayout :: Scientific -> ([Int], Int, Int)
+positiveLayout (Scientific 0 _) = decimalLayout 0 0
+positiveLayout (Scientific c e) = case normalizePositive c e of
+    Scientific c' e' -> decimalLayout c' e'
 
-    ds = map intToDigit is
+fmtAsExponent :: ([Int], Int, Int) -> String
+fmtAsExponent (is, p, pe) =
+    case is of
+      [0] -> "0.0e0"
+      _   -> showLayoutDigits is p ++ ('e' : show pe)
 
 fmtAsFixed :: ([Int], Int) -> String
 fmtAsFixed (is, e)
@@ -1314,16 +1315,16 @@ formatScientific format mbDecs s
   where
     formatPositiveScientific :: Scientific -> String
     formatPositiveScientific s' = case format of
-        Generic  -> fmtAsGeneric        $ toDecimalDigits s'
-        Exponent -> fmtAsExponentMbDecs $ toDecimalDigits s'
+        Generic  -> fmtAsGeneric        $ positiveLayout s'
+        Exponent -> fmtAsExponentMbDecs $ positiveLayout s'
         Fixed    -> fmtAsFixedMbDecs    $ toDecimalDigits s'
 
-    fmtAsGeneric :: ([Int], Int) -> String
-    fmtAsGeneric x@(_is, e)
-        | e < 0 || e > 7 = fmtAsExponentMbDecs x
-        | otherwise      = fmtAsFixedMbDecs x
+    fmtAsGeneric :: ([Int], Int, Int) -> String
+    fmtAsGeneric x = case x of
+        (is, 1, pe) | pe >= -1 && pe <= 6 -> fmtAsFixedMbDecs (is, pe + 1)
+        _                                 -> fmtAsExponentMbDecs x
 
-    fmtAsExponentMbDecs :: ([Int], Int) -> String
+    fmtAsExponentMbDecs :: ([Int], Int, Int) -> String
     fmtAsExponentMbDecs x = case mbDecs of
                               Nothing  -> fmtAsExponent x
                               Just dec -> fmtAsExponentDecs dec x
@@ -1333,16 +1334,13 @@ formatScientific format mbDecs s
                            Nothing  -> fmtAsFixed x
                            Just dec -> fmtAsFixedDecs dec x
 
-    fmtAsExponentDecs :: Int -> ([Int], Int) -> String
-    fmtAsExponentDecs dec (is, e) =
+    fmtAsExponentDecs :: Int -> ([Int], Int, Int) -> String
+    fmtAsExponentDecs dec x@(is, p, _) =
         let dec' = max dec 1 in
             case is of
              [0] -> '0' :'.' : take dec' (repeat '0') ++ "e0"
-             _ ->
-              let (ei,is') = roundTo (dec'+1) is
-              in case map intToDigit (if ei > 0 then init is' else is') of
-                   [] -> ""
-                   d:ds' -> d:'.':ds' ++ 'e':show (e-1+ei)
+             _ -> case roundLayout (p + dec') x of
+                    (is', p', pe') -> showLayoutDigits is' p' ++ 'e' : show pe'
 
     fmtAsFixedDecs :: Int -> ([Int], Int) -> String
     fmtAsFixedDecs dec (is, e) =
@@ -1379,17 +1377,26 @@ formatScientific format mbDecs s
 -- The last property means that the coefficient will be normalized, i.e. doesn't
 -- contain trailing zeros.
 --
--- /Note:/ 'toDecimalDigits' uses 'normalize' and therefore ill-behaves
--- for extreme values.
+-- /Note:/ the exponent @e@ is an 'Int', so it can't hold the result for a
+-- number whose normalized exponent is within @n@ of 'maxBound', like
+-- @'scientific' 1 'maxBound'@: 'toDecimalDigits' calls 'error' for such a
+-- number, rather than return a wrong exponent. 'show', 'formatScientific' and
+-- the builders print every number correctly.
 --
 toDecimalDigits :: Scientific -> ([Int], Int)
 toDecimalDigits (Scientific 0  _)  = ([0], 0)
 toDecimalDigits (Scientific c' e') =
     case normalizePositive c' e' of
-      Scientific c e -> (ds, length ds + e)
+      Scientific c e
+          -- n >= 1, so maxBound - n doesn't overflow.
+        | e > maxBound - n -> error $
+            "Data.Scientific.toDecimalDigits: the exponent of " ++
+            show c ++ "e" ++ show e ++ " doesn't fit in an Int"
+        | otherwise -> (ds, n + e)
         where
           -- show for Integer is faster than repeated quotRem _ 10
           ds = map (\d -> ord d - ord '0') (show c)
+          n = length ds
 
 ----------------------------------------------------------------------
 -- Normalization
@@ -1401,11 +1408,15 @@ toDecimalDigits (Scientific c' e') =
 -- You should rarely have a need for this function since scientific numbers are
 -- automatically normalized when pretty-printed and in 'toDecimalDigits'.
 --
--- /Note:/ 'normalize' ill-behaves for extreme values: the Int exponent
--- may overflow
+-- /Note:/ the 'base10Exponent' of the result is at most 'maxBound'. When
+-- dividing out every power of 10 would take it past 'maxBound', only as many
+-- are divided out as fit, so the 'coefficient' keeps some trailing zeros. The
+-- result is still the same for every representation of the same number.
 --
--- >>> normalize (scientific 10 maxBound) == scientific 1 minBound
+-- >>> normalize (scientific 10 maxBound) == scientific 10 maxBound
 -- True
+-- >>> let n = normalize (scientific 1000 (maxBound - 1)) in (coefficient n, base10Exponent n)
+-- (100,9223372036854775807)
 --
 normalize :: Scientific -> Scientific
 normalize (Scientific c e) = case compare c 0 of
@@ -1413,9 +1424,16 @@ normalize (Scientific c e) = case compare c 0 of
     LT -> -(normalizePositive (-c) e)
     EQ -> Scientific 0 0
 
+-- | Normalize a positive coefficient and its exponent, without letting the
+-- exponent go past 'maxBound': see 'normalize'.
 normalizePositive :: Integer -> Int -> Scientific
 normalizePositive !c !e = case stripPowers c 10 of
-    (c', k) -> Scientific c' (e+k)
+    (c', k)
+        -- k >= 0, so maxBound - k doesn't overflow.
+      | e <= maxBound - k -> Scientific c' (e + k)
+        -- Here e > maxBound - k >= 0, so maxBound - e doesn't overflow, and
+        -- it is less than k: put back the zeros that don't fit.
+      | otherwise -> Scientific (c' * magnitude (k - (maxBound - e))) maxBound
 
 stripPowers :: Integer -> Integer -> (Integer, Int)
 stripPowers !c !p

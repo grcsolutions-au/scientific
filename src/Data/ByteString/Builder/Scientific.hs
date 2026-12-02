@@ -15,7 +15,7 @@ import qualified Data.ByteString.Char8 as BC8
 import           Data.ByteString.Builder (Builder, string8, char8, intDec)
 import           Data.ByteString.Builder.Extra (byteStringCopy)
 
-import Utils (roundTo, i2d)
+import Utils (roundTo, i2d, decimalLayout, roundLayout, showLayoutDigits)
 
 import Data.Monoid                  ((<>))
 
@@ -33,38 +33,36 @@ formatScientificBuilder :: FPFormat
                         -> Scientific
                         -> Builder
 formatScientificBuilder fmt decs scntfc
-   | scntfc < 0 = char8 '-' <> doFmt fmt (Scientific.toDecimalDigits (-scntfc))
-   | otherwise  =              doFmt fmt (Scientific.toDecimalDigits   scntfc)
+   | scntfc < 0 = char8 '-' <> doFmt fmt (-scntfc)
+   | otherwise  =              doFmt fmt   scntfc
  where
-  doFmt format (is, e) =
-    let ds = map i2d is in
-    case format of
-     Generic ->
-      doFmt (if e < 0 || e > 7 then Exponent else Fixed)
-            (is,e)
-     Exponent ->
+  doFmt format s = case format of
+     Generic -> case layout of
+       (is, 1, pe) | pe >= -1 && pe <= 6 -> fmtFixed (is, pe + 1)
+       _                                 -> fmtExponent layout
+     Exponent -> fmtExponent layout
+     Fixed -> fmtFixed (Scientific.toDecimalDigits s)
+   where
+    layout = case Scientific.normalize s of
+      n -> decimalLayout (Scientific.coefficient n) (Scientific.base10Exponent n)
+
+  fmtExponent (is, p, pe) =
       case decs of
-       Nothing ->
-        let show_e' = intDec (e-1) in
-        case ds of
-          "0"     -> byteStringCopy "0.0e0"
-          [d]     -> char8 d <> byteStringCopy ".0e" <> show_e'
-          (d:ds') -> char8 d <> char8 '.' <> string8 ds' <> char8 'e' <> show_e'
-          []      -> error $ "Data.ByteString.Builder.Scientific.formatScientificBuilder" ++
-                             "/doFmt/Exponent: []"
+       Nothing -> case is of
+         [0] -> byteStringCopy "0.0e0"
+         _   -> string8 (showLayoutDigits is p) <> char8 'e' <> intDec pe
        Just dec ->
         let dec' = max dec 1 in
         case is of
          [0] -> byteStringCopy "0." <>
                 byteStringCopy (BC8.replicate dec' '0') <>
                 byteStringCopy "e0"
-         _ ->
-          let (ei,is') = roundTo (dec'+1) is
-          in case map i2d (if ei > 0 then init is' else is') of
-                [] -> mempty
-                d:ds' -> char8 d <> char8 '.' <> string8 ds' <> char8 'e' <> intDec (e-1+ei)
-     Fixed ->
+         _ -> case roundLayout (p + dec') (is, p, pe) of
+                (is', p', pe') -> string8 (showLayoutDigits is' p') <> char8 'e' <> intDec pe'
+
+  fmtFixed (is, e) =
       let
+       ds = map i2d is
        mk0 ls = case ls of { "" -> char8 '0' ; _ -> string8 ls}
       in
       case decs of

@@ -32,6 +32,7 @@ import qualified Data.ByteString.Lazy.Char8         as BLC8
 import qualified Data.ByteString.Builder.Scientific as B
 import qualified Data.ByteString.Builder            as B
 import           Text.ParserCombinators.ReadP (readP_to_S)
+import           Control.Exception (ErrorCall(..), evaluate, try)
 
 main :: IO ()
 main = testMain $ testGroup "scientific"
@@ -85,6 +86,52 @@ main = testMain $ testGroup "scientific"
             Left NotAnInteger @=? toBoundedIntegerOrErrorReason @Word8 (scientific (-5) minBound)
         , testCase "floatingOrInteger 1e(minBound)" $
             Left 0 @=? floatingOrInteger @Double @Integer (scientific 1 minBound)
+        ]
+      -- Normalising and printing add to the exponent, which used to wrap
+      -- around near maxBound, and printing 1e(minBound) wrote an exponent
+      -- that parsers read back wrapped: both printed a different number.
+    , testGroup "extreme exponents"
+        [ testGroup "show"
+            [ testCase "5255438310059751140e(maxBound)" $
+                show xMax @?= "5255438310059751140.0e9223372036854775807"
+            , testCase "525543831005975114e(maxBound - 5)" $
+                show xNearMax @?= "5255438310059.75114e9223372036854775807"
+            , testCase "1e(minBound)" $
+                show xMin @?= "0.1e-9223372036854775807"
+            , testCase "-1e(minBound)" $
+                show (negate xMin) @?= "-0.1e-9223372036854775807"
+            , testCase "1.5 is unchanged" $
+                show (1.5 :: Scientific) @?= "1.5"
+            , testCase "15e(maxBound - 1) is unchanged" $
+                show (scientific 15 (maxBound - 1)) @?= "1.5e9223372036854775807"
+            ]
+        , testGroup "roundtrips"
+            [ testGroup (show (coefficient x, base10Exponent x)) (roundtripCases x) | x <- extremeValues ]
+        , testCase "formatScientific Exponent (Just 1) carries at maxBound" $
+            (read (formatScientific Exponent (Just 1) (scientific 999 (maxBound - 2))) :: Scientific)
+              @?= scientific 1000 (maxBound - 2)
+        , testCase "formatScientific Exponent (Just 2) at maxBound" $
+            formatScientific Exponent (Just 2) xNearMax @?= "5255438310059.75e9223372036854775807"
+        , testCase "normalize caps the exponent at maxBound" $
+            coefExp (normalize (scientific 10 maxBound)) @?= (10, maxBound)
+        , testCase "normalize strips the zeros that fit" $
+            coefExp (normalize (scientific 1000 (maxBound - 1))) @?= (100, maxBound)
+        , testCase "toDecimalDigits errors when its exponent doesn't fit" $ do
+            r <- try (evaluate (snd (toDecimalDigits (scientific 1 maxBound))))
+            case r of
+              Left (ErrorCall _) -> return ()
+              Right e -> assertBool ("expected an error, got exponent " ++ show e) False
+        , testCase "toDecimalDigits 1e(minBound)" $
+            toDecimalDigits (scientific 1 minBound) @?= ([1], minBound + 1)
+        , testGroup "printed text is the same number"
+            [ testCase (show (coefExp x)) $ mapM_ (\(name, t) -> (name, exactText t) @?= (name, Just (exactValue x))) (printings x)
+            | x <- extremeValues ]
+        , testProperty "printed text near the exponent bounds is the same number" $
+            QC.forAll extremeScientific $ \x ->
+              QC.conjoin [ QC.counterexample name (exactText t === Just (exactValue x)) | (name, t) <- printings x ]
+        , testProperty "roundtrips near the exponent bounds" $
+            QC.forAll extremeScientific $ \x ->
+              QC.conjoin [ QC.counterexample name (read t === x) | (name, t) <- printings x ]
         ]
 
     , testGroup "toBoundedInteger"
@@ -583,6 +630,97 @@ main = testMain $ testGroup "scientific"
 -- used as type annotation
 theSci :: Scientific -> Scientific
 theSci = id
+
+----------------------------------------------------------------------
+-- Extreme exponents
+----------------------------------------------------------------------
+
+-- | A number whose printed exponent would be above maxBound.
+xMax :: Scientific
+xMax = scientific 5255438310059751140 maxBound
+
+-- | A number whose printed exponent would be maxBound + 12.
+xNearMax :: Scientific
+xNearMax = scientific 525543831005975114 (maxBound - 5)
+
+-- | A number whose printed exponent would be minBound.
+xMin :: Scientific
+xMin = scientific 1 minBound
+
+extremeValues :: [Scientific]
+extremeValues =
+  concatMap (\x -> [x, negate x])
+    [ xMax, xNearMax, xMin
+    , scientific 1 maxBound
+    , scientific 123 minBound
+    , scientific 999 (maxBound - 2)
+    ]
+
+coefExp :: Scientific -> (Integer, Int)
+coefExp s = (coefficient s, base10Exponent s)
+
+-- | Every way of printing a number at full precision, by name.
+printings :: Scientific -> [(String, String)]
+printings x =
+  [ ("show", show x)
+  , ("formatScientific Generic", formatScientific Generic Nothing x)
+  , ("formatScientific Exponent", formatScientific Exponent Nothing x)
+  , ("ByteString scientificBuilder", BLC8.unpack (B.toLazyByteString (B.scientificBuilder x)))
+  , ("Text scientificBuilder", TL.unpack (TLB.toLazyText (T.scientificBuilder x)))
+  , ("ByteString formatScientificBuilder Exponent", BLC8.unpack (B.toLazyByteString (B.formatScientificBuilder B.Exponent Nothing x)))
+  , ("Text formatScientificBuilder Exponent", TL.unpack (TLB.toLazyText (T.formatScientificBuilder T.Exponent Nothing x)))
+  ]
+
+-- | Each printing reads back as the same number.
+roundtripCases :: Scientific -> [TestTree]
+roundtripCases x = [ testCase name (read t @?= x) | (name, t) <- printings x ]
+
+-- | The value of a number as a coefficient without trailing zeros and an
+-- 'Integer' exponent, so that it can't wrap around.
+exactValue :: Scientific -> (Integer, Integer)
+exactValue x = normalizeExact (coefficient x) (toInteger (base10Exponent x))
+
+normalizeExact :: Integer -> Integer -> (Integer, Integer)
+normalizeExact 0 _ = (0, 0)
+normalizeExact c e = case quotRem c 10 of
+  (q, 0) -> normalizeExact q (e + 1)
+  _      -> (c, e)
+
+-- | Read printed text like @-12.34e56@ with 'Integer' arithmetic, so that the
+-- exponent can't wrap around.
+exactText :: String -> Maybe (Integer, Integer)
+exactText t0 = case t0 of
+    '-' : t -> fmap (\(c, e) -> (negate c, e)) (unsigned t)
+    t       -> unsigned t
+  where
+    unsigned t =
+      let (int, rest0) = span isDigitChar t
+          (frac, rest1) = case rest0 of
+            '.' : r -> span isDigitChar r
+            r       -> ("", r)
+      in case rest1 of
+           _ | null int -> Nothing
+           "" -> Just (mk int frac 0)
+           e : r | e `elem` "eE" -> case r of
+             '-' : ds | valid ds -> Just (mk int frac (negate (read ds)))
+             ds | valid ds -> Just (mk int frac (read ds))
+             _ -> Nothing
+           _ -> Nothing
+    valid ds = not (null ds) && all isDigitChar ds
+    isDigitChar ch = ch >= '0' && ch <= '9'
+    mk int frac e = normalizeExact (read (int ++ frac)) (e - toInteger (length frac))
+
+-- | Numbers whose exponents are near the bounds, with small coefficients and
+-- trailing zeros, which are the cases where printing's exponent arithmetic
+-- can overflow.
+extremeScientific :: QC.Gen Scientific
+extremeScientific = do
+  c <- QC.oneof [ QC.getNonZero <$> QC.arbitrary
+                , QC.elements ([-9 .. -1] ++ [1 .. 9])
+                ]
+  zeros <- QC.choose (0, 25 :: Int)
+  e <- QC.elements ([maxBound - 40 .. maxBound] ++ [minBound .. minBound + 40])
+  return (scientific (c * 10 ^ zeros) e)
 
 testMain :: TestTree -> IO ()
 testMain = defaultMainWithIngredients defaultIngredients
